@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/bodgit/rompatch/compare/v1.1.0...v1.2.0) (2026-12-26)
+
+
+### Features
+
+* convert byte-swapped ROMs when applying N64 APS patches ([#5](https://github.com/bodgit/rompatch/issues/5)) ([cc79b0e](https://github.com/bodgit/rompatch/commit/cc79b0ee7188041314592bdd1a4e01745ae126b4))
+
 ## [1.1.0](https://github.com/bodgit/rompatch/compare/v1.0.0...v1.1.0) (2026-12-26)
 
 
