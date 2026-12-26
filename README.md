@@ -102,7 +102,7 @@ if v, ok := p.(*rompatch.PPF); ok {
 
 Some version 3 patches also store the bytes they replace, in which case `Reverse` returns a patch that puts them back, or `ErrNoUndoData` otherwise. The source isn't validated when undoing a patch.
 
-APS is two unrelated formats with the same name, one for N64 ROMs and one for GBA ROMs; both are detected automatically and parsed as `*rompatch.APSN64` or `*rompatch.APSGBA`. An N64 patch made from an N64 ROM checks the source's cart ID and CRC, reported as soon as they're reached. A GBA patch checks the size of the source, which is reported by the final `Read` like BPS and UPS, and the CRC-16 of each 64 KiB block it changes, before any of that block is returned. Both have `SkipValidation`, the same as PPF.
+APS is two unrelated formats with the same name, one for N64 ROMs and one for GBA ROMs; both are detected automatically and parsed as `*rompatch.APSN64` or `*rompatch.APSGBA`. An N64 patch made from an N64 ROM checks the source's cart ID and CRC, reported as soon as they're reached, and converts a ROM in a different byte order. A GBA patch checks the size of the source, which is reported by the final `Read` like BPS and UPS, and the CRC-16 of each 64 KiB block it changes, before any of that block is returned. Both have `SkipValidation`, the same as PPF.
 
 ### Memory use
 
@@ -125,7 +125,8 @@ Behaviour follows [Flips](https://github.com/Alcaro/Flips), the [BPS specificati
 * PPF undo data is applied last record first, which restores the original even if records overlap.
 * A PPF file ID is found by its markers, as tools disagree on the size of the length after it.
 * APS output is the size the patch records: the source is truncated or padded with zeros to fit, and N64 records beyond it are ignored.
-* An N64 APS patch with an encoding method other than 0, the only one defined, is an error. The byte order the patch records for the ROM isn't used, so a source in the other byte order fails validation rather than being converted.
+* An N64 APS patch with an encoding method other than 0, the only one defined, is an error.
+* An N64 APS patch made from an N64 ROM applies to a ROM in any byte order, big-endian (`.z64`), byte-swapped (`.v64`) or little-endian (`.n64`), and the output is in the same byte order as the source. The byte order the patch records isn't trusted, as Rom Patcher JS guesses it from the file name; whichever byte order gives the cart ID and CRC the patch checks is used, falling back to the recorded one. Any incomplete group of four bytes at the end is left alone.
 * A patch starting `APS10` is an N64 patch, unless it isn't valid as one but is as a GBA patch, whose magic is `APS1` followed by a size that can start with `0`.
 * GBA APS blocks are checked over the part that lies within the file; the rest of the source reads as zeros. GBA records can be in any order but can't overlap.
 

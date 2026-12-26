@@ -1512,6 +1512,9 @@ func FuzzApply(f *testing.F) {
 	f.Add(apsN64{headerType: 1, cartID: []byte("NXE"), crc: make([]byte, 8), size: 9}.encode(), source)
 	f.Add(encodeAPSGBA(source, []byte("the slow brown fox")), source)
 
+	rom := z64ROM(0x80)
+	f.Add(n64Patch(rom, append(bytes.Clone(rom), 'x'), z64).encode(), reorder(rom, v64))
+
 	f.Fuzz(func(_ *testing.T, patch, data []byte) {
 		p, err := rompatch.Parse(bytes.NewReader(patch))
 		if err != nil {
