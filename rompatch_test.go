@@ -107,7 +107,7 @@ func apply(t *testing.T, source, patch []byte) ([]byte, error) {
 func TestParseFormat(t *testing.T) {
 	t.Parallel()
 
-	for _, b := range []string{"", "PATC", "BPS", "UPS", "PPF", "PPF40", "garbage"} {
+	for _, b := range []string{"", "PATC", "BPS", "UPS", "PPF", "PPF40", "APS", "garbage"} {
 		if _, err := rompatch.Parse(bytes.NewReader([]byte(b))); !errors.Is(err, rompatch.ErrFormat) {
 			t.Errorf("Parse(%q) = %v", b, err)
 		}
@@ -1082,6 +1082,26 @@ func TestPPFValidationFailsEarly(t *testing.T) {
 	}
 }
 
+// A mismatch in bytes that a record replaces, skipped in one go right up to the
+// end of the validation block, mustn't be lost.
+func TestPPFValidationUnderLastRecord(t *testing.T) {
+	t.Parallel()
+
+	const bin = 0x9320
+
+	source := make([]byte, 0x10000)
+	block := bytes.Clone(source[bin : bin+1024])
+	source[bin+1023] = 1
+
+	p := parsePPF(t, ppf{version: 3, block: block, records: []ppfRecord{
+		{offset: bin + 1024 - 255, data: make([]byte, 255)},
+	}}.encode())
+
+	if _, err := io.ReadAll(p.Apply(bytes.NewReader(source))); !errors.Is(err, rompatch.ErrSourceChecksum) {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // countingReader is an endless source of zeros.
 type countingReader struct{ n int }
 
@@ -1225,6 +1245,8 @@ func TestSourceError(t *testing.T) {
 		"bps":      bps([]byte("ab"), []byte("ab"), nil, action(sourceRead, 2)),
 		"ups":      encodeUPS([]byte("ab"), []byte("ab")),
 		"ppf":      ppf{version: 2, block: make([]byte, 1024)}.encode(),
+		"aps n64":  apsN64{headerType: 1, cartID: make([]byte, 3), crc: make([]byte, 8), size: 2}.encode(),
+		"aps gba":  encodeAPSGBA([]byte("ab"), []byte("ac")),
 	} {
 		p, err := rompatch.Parse(bytes.NewReader(patch))
 		if err != nil {
@@ -1486,6 +1508,9 @@ func FuzzApply(f *testing.F) {
 	f.Add(ppf{version: 2, fileID: "id", records: []ppfRecord{{offset: 2, data: []byte("x")}}}.encode(), source)
 	f.Add(ips(nil, literal(100, 'a'), run(2, 9, 'b')), []byte("abc"))
 	f.Add(bps(source, nil, nil, nil), []byte(nil))
+	f.Add(apsN64{size: 50, records: [][]byte{apsLiteral(3, 'x'), apsRun(60, 'y', 3)}}.encode(), source)
+	f.Add(apsN64{headerType: 1, cartID: []byte("NXE"), crc: make([]byte, 8), size: 9}.encode(), source)
+	f.Add(encodeAPSGBA(source, []byte("the slow brown fox")), source)
 
 	f.Fuzz(func(_ *testing.T, patch, data []byte) {
 		p, err := rompatch.Parse(bytes.NewReader(patch))

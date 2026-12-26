@@ -3,7 +3,6 @@ package rompatch
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -137,7 +136,7 @@ func (p *PPF) Reverse() (*PPF, error) {
 // as soon as it reaches them. Version 1 patches have no checks.
 func (p *PPF) Apply(source io.Reader) io.Reader {
 	if p.size >= 0 || p.block != nil {
-		source = &ppfValidator{r: source, size: p.size, block: p.block, offset: p.blockOffset}
+		source = &validator{r: source, size: p.size, checks: []check{{offset: p.blockOffset, data: p.block}}}
 	}
 
 	r := &overlayReader{source: source, segments: p.segments, limit: -1}
@@ -276,40 +275,4 @@ func (p *PPF) parseFileID(b []byte) error {
 	p.fileID = b[:end:end]
 
 	return nil
-}
-
-// ppfValidator checks a source as it passes through. It sits between the source
-// and the reader applying the patch so that it also sees the bytes that are
-// discarded because a record replaces them.
-type ppfValidator struct {
-	r      io.Reader
-	size   int64
-	block  []byte
-	offset int64
-	pos    int64
-}
-
-func (v *ppfValidator) Read(p []byte) (int, error) {
-	n, err := v.r.Read(p)
-
-	start := max(v.pos, v.offset)
-	end := min(v.pos+int64(n), v.offset+int64(len(v.block)))
-
-	if start < end && !bytes.Equal(p[start-v.pos:end-v.pos], v.block[start-v.offset:end-v.offset]) {
-		return n, fmt.Errorf("%w: validation block differs", ErrSourceChecksum)
-	}
-
-	v.pos += int64(n)
-
-	if errors.Is(err, io.EOF) {
-		if v.size >= 0 && v.pos != v.size {
-			return n, ErrSourceSize
-		}
-
-		if v.pos < v.offset+int64(len(v.block)) && v.block != nil {
-			return n, ErrSourceSize
-		}
-	}
-
-	return n, err //nolint:wrapcheck
 }

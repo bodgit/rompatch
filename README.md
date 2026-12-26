@@ -4,14 +4,14 @@
 [![GoDoc](https://godoc.org/github.com/bodgit/rompatch?status.svg)](https://godoc.org/github.com/bodgit/rompatch)
 ![GitHub go.mod Go version](https://img.shields.io/github/go-mod/go-version/bodgit/rompatch)
 
-# IPS, BPS, UPS and PPF patches
+# IPS, BPS, UPS, PPF and APS patches
 
-The [github.com/bodgit/rompatch](https://github.com/bodgit/rompatch) package applies IPS, BPS, UPS and PPF patches as a stream.
+The [github.com/bodgit/rompatch](https://github.com/bodgit/rompatch) package applies IPS, BPS, UPS, PPF and APS patches as a stream.
 
 * The source is a plain `io.Reader` and is only ever read forwards, so a file inside a zip archive works without extracting it first.
 * The patched data is an `io.Reader` too and is produced as it is read.
 * The format is detected automatically, and a parsed patch can be applied any number of times, concurrently if needed.
-* The checks that BPS, UPS and PPF patches carry are made as part of reading, and malformed patches are rejected before any output is produced.
+* The checks that BPS, UPS, PPF and APS patches carry are made as part of reading, and malformed patches are rejected before any output is produced.
 * Pure Go with no dependencies.
 
 How to patch a file in a zip archive:
@@ -102,17 +102,19 @@ if v, ok := p.(*rompatch.PPF); ok {
 
 Some version 3 patches also store the bytes they replace, in which case `Reverse` returns a patch that puts them back, or `ErrNoUndoData` otherwise. The source isn't validated when undoing a patch.
 
+APS is two unrelated formats with the same name, one for N64 ROMs and one for GBA ROMs; both are detected automatically and parsed as `*rompatch.APSN64` or `*rompatch.APSGBA`. An N64 patch made from an N64 ROM checks the source's cart ID and CRC, reported as soon as they're reached. A GBA patch checks the size of the source, which is reported by the final `Read` like BPS and UPS, and the CRC-16 of each 64 KiB block it changes, before any of that block is returned. Both have `SkipValidation`, the same as PPF.
+
 ### Memory use
 
 The patch is always read into memory, as IPS records can be in any order and BPS and UPS patches end with their checksums.
 
-IPS, UPS and PPF patches need nothing further, whatever the size of the source. IPS and PPF records are sorted when the patch is parsed; where they overlap, the later one wins. UPS is already in order and can't overlap.
+IPS, UPS, PPF and APS patches need nothing further, whatever the size of the source, apart from a single 64 KiB block for a GBA APS patch. IPS and PPF records are sorted when the patch is parsed; where they overlap, the later one wins. UPS is already in order and can't overlap.
 
 BPS is less accommodating. Its output is sequential, but actions can read from anywhere in the source and from anywhere in the output so far, so that data has to be retained. Parsing works out how far back a patch ever reaches and only that much is kept, in the worst case the whole of the source and the output. A patch that makes no such references needs no buffering at all. `BPS.BufferSize` reports the figure, and as it's up to the patch, check it before applying a patch that you don't trust.
 
 ### Compatibility
 
-Behaviour follows [Flips](https://github.com/Alcaro/Flips), the [BPS specification](https://github.com/Alcaro/Flips/blob/master/bps_spec.md) and the [PPF3 specification](https://github.com/meunierd/ppf/blob/master/ppfdev/PPF3.txt):
+Behaviour follows [Flips](https://github.com/Alcaro/Flips), the [BPS specification](https://github.com/Alcaro/Flips/blob/master/bps_spec.md), the [PPF3 specification](https://github.com/meunierd/ppf/blob/master/ppfdev/PPF3.txt) and, for APS, [Rom Patcher JS](https://github.com/marcrobledo/RomPatcher.js):
 
 * An IPS record beyond the end of the source extends the output, padded with zeros.
 * The optional IPS truncation size can only shorten the output, never lengthen it.
@@ -122,5 +124,9 @@ Behaviour follows [Flips](https://github.com/Alcaro/Flips), the [BPS specificati
 * A PPF record beyond the end of the source extends the output, padded with zeros. Offsets can be enormous in version 3, so `PPF.Extent` reports how far a patch reaches.
 * PPF undo data is applied last record first, which restores the original even if records overlap.
 * A PPF file ID is found by its markers, as tools disagree on the size of the length after it.
+* APS output is the size the patch records: the source is truncated or padded with zeros to fit, and N64 records beyond it are ignored.
+* An N64 APS patch with an encoding method other than 0, the only one defined, is an error. The byte order the patch records for the ROM isn't used, so a source in the other byte order fails validation rather than being converted.
+* A patch starting `APS10` is an N64 patch, unless it isn't valid as one but is as a GBA patch, whose magic is `APS1` followed by a size that can start with `0`.
+* GBA APS blocks are checked over the part that lies within the file; the rest of the source reads as zeros. GBA records can be in any order but can't overlap.
 
 Flips will optionally apply a BPS patch to the wrong file, and detects the direction of a UPS patch. Neither is supported.

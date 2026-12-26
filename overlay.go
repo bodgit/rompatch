@@ -1,6 +1,7 @@
 package rompatch
 
 import (
+	"bytes"
 	"cmp"
 	"container/heap"
 	"errors"
@@ -197,11 +198,119 @@ func (r *overlayReader) readSource(p []byte) (int, error) {
 }
 
 // sourceError annotates an error from reading the source, unless it is already
-// a verdict on the source from a wrapper around it.
+// a verdict on the source from a wrapper around it, or nil.
 func sourceError(err error) error {
-	if errors.Is(err, ErrSourceSize) || errors.Is(err, ErrSourceChecksum) {
+	if err == nil || errors.Is(err, ErrSourceSize) || errors.Is(err, ErrSourceChecksum) {
 		return err
 	}
 
 	return fmt.Errorf("rompatch: reading source: %w", err)
+}
+
+// check is what a source must contain at offset.
+type check struct {
+	offset int64
+	data   []byte
+}
+
+// validator checks a source as it passes through. It sits between the source
+// and the reader applying the patch so that it also sees the bytes that are
+// discarded because a record replaces them. A mismatch is reported as soon as
+// it is read. Any negative size means the size of the source isn't checked.
+//
+// A mismatch is sticky, as io.CopyN and the like drop an error that comes with
+// all of the bytes they asked for.
+type validator struct {
+	r      io.Reader
+	size   int64
+	checks []check
+	pos    int64
+	err    error
+}
+
+func (v *validator) Read(p []byte) (int, error) {
+	if v.err != nil {
+		return 0, v.err
+	}
+
+	n, err := v.r.Read(p)
+
+	for _, c := range v.checks {
+		start := max(v.pos, c.offset)
+		end := min(v.pos+int64(n), c.offset+int64(len(c.data)))
+
+		if start < end && !bytes.Equal(p[start-v.pos:end-v.pos], c.data[start-c.offset:end-c.offset]) {
+			v.err = fmt.Errorf("%w: differs at offset %#x", ErrSourceChecksum, c.offset)
+
+			return n, v.err
+		}
+	}
+
+	v.pos += int64(n)
+
+	if errors.Is(err, io.EOF) && v.short() {
+		v.err = ErrSourceSize
+
+		return n, v.err
+	}
+
+	return n, err //nolint:wrapcheck
+}
+
+// short reports whether a source that has ended is too short.
+func (v *validator) short() bool {
+	if v.size >= 0 && v.pos != v.size {
+		return true
+	}
+
+	for _, c := range v.checks {
+		if v.pos < c.offset+int64(len(c.data)) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// paddedSource reads a source as if it was followed by an endless run of zeros,
+// counting how much of it is real.
+type paddedSource struct {
+	r    io.Reader
+	size int64 // bytes read from r
+	eof  bool
+}
+
+func (s *paddedSource) Read(p []byte) (int, error) {
+	if !s.eof {
+		n, err := s.r.Read(p)
+		s.size += int64(n)
+
+		switch {
+		case errors.Is(err, io.EOF):
+			s.eof = true
+		case err != nil:
+			return n, err //nolint:wrapcheck // annotated by whatever reads this
+		}
+
+		if n > 0 || !s.eof {
+			return n, nil
+		}
+	}
+
+	clear(p)
+
+	return len(p), nil
+}
+
+// drain reads the rest of the source to find its size.
+func (s *paddedSource) drain() error {
+	if s.eof {
+		return nil
+	}
+
+	n, err := io.Copy(io.Discard, s.r)
+	s.size += n
+	s.eof = true
+
+	return err //nolint:wrapcheck // annotated by whatever reads this
 }
