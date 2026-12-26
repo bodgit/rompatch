@@ -19,6 +19,7 @@ const apsBlock = 64 << 10
 type apsN64 struct {
 	headerType  byte
 	encoding    byte
+	format      byte // N64 header type only, 0 for V64 and 1 for Z64
 	description string
 	cartID      []byte // N64 header type only
 	crc         []byte // N64 header type only
@@ -32,7 +33,7 @@ func (p apsN64) encode() []byte {
 	b = append(b, fmt.Sprintf("%-50s", p.description)...)
 
 	if p.headerType == 1 {
-		b = append(b, 1)
+		b = append(b, p.format)
 		b = append(b, p.cartID...)
 		b = append(b, p.crc...)
 		b = append(b, make([]byte, 5)...)
@@ -565,6 +566,224 @@ func TestRandomAPSGBA(t *testing.T) {
 
 		for name, wrap := range readers() {
 			if err := iotest.TestReader(p.Apply(wrap(bytes.NewReader(source))), target); err != nil {
+				t.Fatalf("seed %d, %s: %v", seed, name, err)
+			}
+		}
+	}
+}
+
+// n64Order is one of the byte orders of an N64 ROM.
+type n64Order int
+
+const (
+	z64 n64Order = iota
+	v64
+	n64
+)
+
+// reorder returns a copy of b converted between .z64 and another byte order,
+// leaving any incomplete group at the end alone. Each conversion is its own
+// inverse.
+func reorder(b []byte, o n64Order) []byte {
+	perm := [...][4]int{z64: {0, 1, 2, 3}, v64: {1, 0, 3, 2}, n64: {3, 2, 1, 0}}[o]
+	out := bytes.Clone(b)
+
+	for i := 0; i+4 <= len(b); i += 4 {
+		for j, k := range perm {
+			out[i+j] = b[i+k]
+		}
+	}
+
+	return out
+}
+
+// z64ROM returns a big-endian ROM with a recognisable cart ID and CRC.
+func z64ROM(size int) []byte {
+	b := n64ROM(size)
+	copy(b, []byte{0x80, 0x37, 0x12, 0x40})
+
+	return b
+}
+
+// n64Patch returns a patch from source to target, both in the given byte
+// order, with the format byte set to match.
+func n64Patch(source, target []byte, o n64Order) apsN64 {
+	format := byte(1)
+	if o == v64 {
+		format = 0
+	}
+
+	p := apsN64{
+		headerType: 1,
+		format:     format,
+		cartID:     bytes.Clone(source[0x3c:0x3f]),
+		crc:        bytes.Clone(source[0x10:0x18]),
+		size:       uint32(len(target)),
+	}
+
+	for at := 0; at < len(target); at += 255 {
+		end := min(at+255, len(target))
+		if at >= len(source) || !bytes.Equal(source[at:min(end, len(source))], target[at:end]) {
+			p.records = append(p.records, apsLiteral(uint32(at), target[at:end]...))
+		}
+	}
+
+	return p
+}
+
+func TestAPSN64ByteOrder(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(17, 18))
+	base := z64ROM(0x1000)
+
+	orders := map[string]n64Order{"z64": z64, "v64": v64, "n64": n64}
+
+	targets := map[string][]byte{
+		"same size": func() []byte {
+			b := bytes.Clone(base)
+			copy(b[0x200:], randomBytes(rng, 300))
+			b[0x41] ^= 1
+
+			return b
+		}(),
+		"partial group": append(bytes.Clone(base), 1, 2, 3),
+		"shorter":       base[:0x801],
+	}
+
+	for patchName, patchOrder := range map[string]n64Order{"z64": z64, "v64": v64} {
+		for sourceName, sourceOrder := range orders {
+			for targetName, target := range targets {
+				patch := n64Patch(reorder(base, patchOrder), reorder(target, patchOrder), patchOrder)
+				p := parseAPSN64(t, patch.encode())
+				source := reorder(base, sourceOrder)
+				want := reorder(target, sourceOrder)
+
+				for name, wrap := range readers() {
+					if err := iotest.TestReader(p.Apply(wrap(bytes.NewReader(source))), want); err != nil {
+						t.Errorf("%s patch, %s source, %s, %s: %v", patchName, sourceName, targetName, name, err)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Rom Patcher JS records the byte order from the file name, so a patch can
+// claim to be for a .v64 ROM while it was made from a .z64 one. The checks show
+// which it really is.
+func TestAPSN64MislabelledByteOrder(t *testing.T) {
+	t.Parallel()
+
+	source := z64ROM(0x1000)
+	target := bytes.Clone(source)
+	copy(target[0x100:], "patched")
+
+	patch := n64Patch(source, target, z64)
+	patch.format = 0
+	p := parseAPSN64(t, patch.encode())
+
+	for name, o := range map[string]n64Order{"z64": z64, "v64": v64, "n64": n64} {
+		got, err := io.ReadAll(p.Apply(bytes.NewReader(reorder(source, o))))
+		if err != nil || !bytes.Equal(got, reorder(target, o)) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Without a match, the byte order the patch records is used, and validation
+// fails unless it is skipped.
+func TestAPSN64RecordedByteOrder(t *testing.T) {
+	t.Parallel()
+
+	source := z64ROM(0x1000)
+	target := bytes.Clone(source)
+	copy(target[0x100:], "patched")
+
+	p := parseAPSN64(t, n64Patch(source, target, z64).encode())
+
+	wrong := bytes.Clone(source)
+	wrong[0x3c] ^= 1
+
+	if _, err := io.ReadAll(p.Apply(bytes.NewReader(reorder(wrong, v64)))); !errors.Is(err, rompatch.ErrSourceChecksum) {
+		t.Fatalf("got %v", err)
+	}
+
+	want := bytes.Clone(target)
+	want[0x3c] ^= 1
+
+	got, err := io.ReadAll(p.SkipValidation().Apply(bytes.NewReader(reorder(wrong, v64))))
+	if err != nil || !bytes.Equal(got, reorder(want, v64)) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Only a patch made from an N64 ROM says what byte order it expects.
+func TestAPSN64SimpleNoConversion(t *testing.T) {
+	t.Parallel()
+
+	source := reorder(z64ROM(0x100), v64)
+
+	got, err := apply(t, source, apsN64{size: 0x100, records: [][]byte{apsLiteral(0, 'a', 'b')}}.encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(got[:2], []byte("ab")) || !bytes.Equal(got[2:], source[2:]) {
+		t.Errorf("got % x", got[:8])
+	}
+}
+
+func TestAPSN64ByteOrderShortSource(t *testing.T) {
+	t.Parallel()
+
+	source := z64ROM(0x1000)
+	p := parseAPSN64(t, n64Patch(source, source, z64).encode())
+
+	for _, n := range []int{0, 3, 4, 0x3e} {
+		if _, err := io.ReadAll(p.Apply(bytes.NewReader(reorder(source, v64)[:n]))); !errors.Is(err, rompatch.ErrSourceSize) {
+			t.Errorf("%d bytes: %v", n, err)
+		}
+	}
+}
+
+// Nothing is read from the source until the patched data is.
+func TestAPSN64ApplyIsLazy(t *testing.T) {
+	t.Parallel()
+
+	source := z64ROM(0x100)
+	counted := &countingReader{}
+
+	parseAPSN64(t, n64Patch(source, source, z64).encode()).Apply(counted)
+
+	if counted.n != 0 {
+		t.Errorf("read %d bytes", counted.n)
+	}
+}
+
+func TestRandomAPSN64ByteOrder(t *testing.T) {
+	t.Parallel()
+
+	orders := []n64Order{z64, v64, n64}
+
+	for seed := range seeds() {
+		rng := rand.New(rand.NewPCG(seed, 19))
+		base := z64ROM(0x40 + 4*rng.IntN(1<<(2+seed%15)))
+		target := make([]byte, max(0x40, len(base)+rng.IntN(512)-256))
+		copy(target, base)
+
+		for range rng.IntN(16) {
+			at := rng.IntN(len(target))
+			copy(target[at:], randomBytes(rng, 1+rng.IntN(64)))
+		}
+
+		patchOrder := orders[rng.IntN(2)]
+		sourceOrder := orders[rng.IntN(3)]
+		p := parseAPSN64(t, n64Patch(reorder(base, patchOrder), reorder(target, patchOrder), patchOrder).encode())
+		want := reorder(target, sourceOrder)
+
+		for name, wrap := range readers() {
+			if err := iotest.TestReader(p.Apply(wrap(bytes.NewReader(reorder(base, sourceOrder)))), want); err != nil {
 				t.Fatalf("seed %d, %s: %v", seed, name, err)
 			}
 		}

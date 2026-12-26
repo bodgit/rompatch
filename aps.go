@@ -26,10 +26,10 @@ const (
 	apsN64TypeSimple = 0
 	apsN64TypeN64    = 1
 
-	// The N64 header records the cart ID and CRC of the ROM the patch was
-	// made from, followed by padding. It also records the ROM's byte order,
-	// but nothing uses that.
+	// The N64 header records the byte order, cart ID and CRC of the ROM the
+	// patch was made from, followed by padding.
 	apsN64InfoLen         = 17
+	apsN64InfoFormat      = 0
 	apsN64InfoCartID      = 1
 	apsN64InfoCRC         = 4
 	apsN64CartIDLen       = 3
@@ -49,13 +49,15 @@ const (
 )
 
 // APSN64 is a parsed APS patch in the format used for N64 ROMs. Patches
-// created from an N64 ROM check its cart ID and CRC; others have no checks at
-// all.
+// created from an N64 ROM check its cart ID and CRC, and convert a ROM in a
+// different byte order; others have no checks at all.
 type APSN64 struct {
-	description string
-	segments    []segment // sorted, non-overlapping
-	size        int64
-	checks      []check
+	description    string
+	segments       []segment // sorted, non-overlapping
+	size           int64
+	checks         []check
+	format         byte // byte order of the ROM the patch was made from
+	skipValidation bool
 }
 
 // APSGBA is a parsed APS patch in the format used for GBA ROMs.
@@ -115,6 +117,7 @@ func parseAPSN64(b []byte) (*APSN64, error) {
 
 		field := func(offset, size int) []byte { return b[offset : offset+size : offset+size] }
 
+		p.format = b[apsN64InfoFormat]
 		p.checks = []check{
 			{offset: apsN64CRCROMOffset, data: field(apsN64InfoCRC, apsN64CRCLen)},
 			{offset: apsN64CartIDROMOffset, data: field(apsN64InfoCartID, apsN64CartIDLen)},
@@ -182,10 +185,11 @@ func (p *APSN64) Description() string { return p.description }
 func (p *APSN64) TargetSize() int64 { return p.size }
 
 // SkipValidation returns a copy of the patch that doesn't check the cart ID and
-// CRC of the source before applying it.
+// CRC of the source before applying it. A source in a different byte order is
+// still converted.
 func (p *APSN64) SkipValidation() *APSN64 {
 	r := *p
-	r.checks = nil
+	r.skipValidation = true
 
 	return &r
 }
@@ -194,9 +198,32 @@ func (p *APSN64) SkipValidation() *APSN64 {
 // zeros to the size of the patched data, and records beyond that are ignored.
 // Unless disabled with SkipValidation, a source with the wrong cart ID or CRC is
 // reported by the returned reader as soon as it reaches them.
+//
+// A patch created from an N64 ROM is applied to a ROM in any of the three byte
+// orders, big-endian (.z64), byte-swapped (.v64) or little-endian (.n64), and
+// the patched data is in the same byte order as the source. The byte order is
+// found from the start of the source, as whichever has the cart ID and CRC that
+// the patch checks, or failing that the one the patch records. Any incomplete
+// group of four bytes at the end is left as it is.
 func (p *APSN64) Apply(source io.Reader) io.Reader {
+	return &lazyReader{start: func() io.Reader {
+		o, source, err := p.byteOrder(source)
+		if err != nil {
+			return &stream{next: func([]byte) (int, error) { return 0, err }}
+		}
+
+		if o.identity() {
+			return p.apply(source)
+		}
+
+		return newSwapReader(p.apply(newSwapReader(source, o)), o.inverse())
+	}}
+}
+
+// apply applies the patch to a source in the byte order it was made for.
+func (p *APSN64) apply(source io.Reader) io.Reader {
 	var v *validator
-	if p.checks != nil {
+	if p.checks != nil && !p.skipValidation {
 		v = &validator{r: source, size: -1, checks: p.checks}
 		source = v
 	}

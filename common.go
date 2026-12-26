@@ -173,3 +173,18 @@ func (s *checkedSource) finish(size int64, sourceCRC32, targetCRC32, wantTargetC
 		return io.EOF
 	}
 }
+
+// lazyReader defers creating a reader until it is first read, so that nothing
+// is read from the source before then.
+type lazyReader struct {
+	start func() io.Reader
+	r     io.Reader
+}
+
+func (l *lazyReader) Read(p []byte) (int, error) {
+	if l.r == nil {
+		l.r = l.start()
+	}
+
+	return l.r.Read(p) //nolint:wrapcheck // the readers it creates annotate their errors
+}
